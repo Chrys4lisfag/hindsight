@@ -18,7 +18,10 @@ Strategies:
 With ``cooldown_seconds`` set, a member that fails is benched for that long: later
 requests skip straight to healthy members instead of re-paying the dead member's
 full retry budget each time. Benched members stay at the end of the order as a
-last resort, so a total outage still gets attempted rather than refused.
+last resort, so a total outage still gets attempted rather than refused. The bench
+is process-wide and keyed by endpoint (provider, model, base_url): every operation
+builds its own chain, and one of them detecting an outage benches that endpoint for
+all of them instead of each operation paying its own detection.
 
 Batch retain and any direct ``_provider_impl`` access operate on the **primary
 member only** (via attribute passthrough) — failover/round-robin apply to the
@@ -38,6 +41,15 @@ if TYPE_CHECKING:
     from .llm_wrapper import ConfiguredLLMProvider, LLMToolCallResult
 
 logger = logging.getLogger(__name__)
+
+_MemberKey = tuple[str, str, str | None]
+
+# Monotonic deadline until which an endpoint is benched, shared by every chain.
+_SHARED_BENCH: dict[_MemberKey, float] = {}
+
+
+def _member_key(member: Any) -> _MemberKey:
+    return (member.provider, member.model, getattr(member, "base_url", None))
 
 
 def _should_failover(exc: BaseException) -> bool:
@@ -85,7 +97,12 @@ class _WeightedRoundRobin:
 class MultiLLMProvider:
     """Route LLM calls across multiple members per a failover / round-robin strategy."""
 
-    def __init__(self, members: list[LLMProvider], strategy: LLMStrategyConfig) -> None:
+    def __init__(
+        self,
+        members: list[LLMProvider],
+        strategy: LLMStrategyConfig,
+        bench: dict[_MemberKey, float] | None = None,
+    ) -> None:
         if not members:
             raise ValueError("MultiLLMProvider requires at least one member")
         self._members = members
@@ -98,8 +115,8 @@ class MultiLLMProvider:
                 f"{len(members)} members (primary + indexed); they must match."
             )
         self._scheduler = _WeightedRoundRobin(weights)
-        # Monotonic deadline until which each member is benched; 0.0 = healthy.
-        self._benched_until = [0.0] * len(members)
+        self._keys = [_member_key(m) for m in members]
+        self._bench_state = _SHARED_BENCH if bench is None else bench
         self._clock = time.monotonic
 
     # ── routing ────────────────────────────────────────────────────────────────
@@ -115,8 +132,8 @@ class MultiLLMProvider:
         if not self._strategy.cooldown_seconds:
             return order
         now = self._clock()
-        healthy = [i for i in order if self._benched_until[i] <= now]
-        benched = [i for i in order if self._benched_until[i] > now]
+        healthy = [i for i in order if self._bench_state.get(self._keys[i], 0.0) <= now]
+        benched = [i for i in order if self._bench_state.get(self._keys[i], 0.0) > now]
         return healthy + benched
 
     def _bench(self, idx: int) -> None:
@@ -124,8 +141,9 @@ class MultiLLMProvider:
         if not cooldown:
             return
         now = self._clock()
-        was_healthy = self._benched_until[idx] <= now
-        self._benched_until[idx] = now + cooldown
+        key = self._keys[idx]
+        was_healthy = self._bench_state.get(key, 0.0) <= now
+        self._bench_state[key] = now + cooldown
         if was_healthy:
             member = self._members[idx]
             logger.warning(
@@ -137,8 +155,7 @@ class MultiLLMProvider:
             )
 
     def _clear_bench(self, idx: int) -> None:
-        if self._benched_until[idx]:
-            self._benched_until[idx] = 0.0
+        if self._bench_state.pop(self._keys[idx], None) is not None:
             member = self._members[idx]
             logger.info("LLM member %d (%s/%s) recovered; back in rotation", idx, member.provider, member.model)
 

@@ -203,9 +203,13 @@ async def test_verify_connection_strict_primary_soft_secondary():
 # ── cooldown benching ──────────────────────────────────────────────────────────
 
 
-def _failover_with_cooldown(*members, cooldown=3600.0):
-    multi = MultiLLMProvider(list(members), LLMStrategyConfig(mode="failover", cooldown_seconds=cooldown))
-    now = [1000.0]
+def _failover_with_cooldown(*members, cooldown=3600.0, bench=None, now=None):
+    multi = MultiLLMProvider(
+        list(members),
+        LLMStrategyConfig(mode="failover", cooldown_seconds=cooldown),
+        bench={} if bench is None else bench,
+    )
+    now = [1000.0] if now is None else now
     multi._clock = lambda: now[0]
     return multi, now
 
@@ -249,6 +253,20 @@ async def test_benched_member_is_still_tried_when_every_healthy_member_fails():
     assert await multi.call(messages=[]) == "RA"
 
 
+async def test_bench_is_shared_across_operation_chains():
+    # Each operation (retain/reflect/consolidation) builds its own chain over the same
+    # endpoints; one detecting the outage must spare the others a second detection.
+    bench, now = {}, [1000.0]
+    retain_primary = FakeMember("gemini", RuntimeError("quota exhausted"))
+    reflect_primary = FakeMember("gemini", RuntimeError("quota exhausted"))
+    retain, _ = _failover_with_cooldown(retain_primary, FakeMember("deepseek", "R1"), bench=bench, now=now)
+    reflect, _ = _failover_with_cooldown(reflect_primary, FakeMember("deepseek", "R2"), bench=bench, now=now)
+
+    assert await retain.call(messages=[]) == "R1"
+    assert await reflect.call(messages=[]) == "R2"
+    assert (retain_primary.calls, reflect_primary.calls) == (1, 0)
+
+
 async def test_without_cooldown_primary_is_retried_every_request():
     a = FakeMember("a", RuntimeError("down"))
     b = FakeMember("b", "RB")
@@ -256,3 +274,16 @@ async def test_without_cooldown_primary_is_retried_every_request():
     await multi.call(messages=[])
     await multi.call(messages=[])
     assert (a.calls, b.calls) == (2, 2)
+
+
+async def test_bench_keys_distinguish_endpoints_sharing_a_model_name():
+    bench, now = {}, [1000.0]
+    down = FakeMember("openai", RuntimeError("down"))
+    down.base_url = "http://a/v1"
+    up = FakeMember("openai", "RA")
+    up.base_url = "http://b/v1"
+    first, _ = _failover_with_cooldown(down, FakeMember("x", "RX"), bench=bench, now=now)
+    second, _ = _failover_with_cooldown(up, FakeMember("y", "RY"), bench=bench, now=now)
+
+    await first.call(messages=[])
+    assert await second.call(messages=[]) == "RA"

@@ -85,15 +85,18 @@ jobs:
 
           # .github/star-history/* are generated artifacts: star-history.yml rewrites them
           # on this fork AND upstream, so they collide on every single sync. Taking the
-          # upstream copy loses nothing — our own scheduled run regenerates the chart.
-          # Anything outside that allowlist is still a real conflict and is never touched.
+          # upstream side loses nothing — our own scheduled run regenerates the chart.
+          # Upstream may also delete them (modify/delete): there is no "theirs" blob to
+          # check out, so mirror the deletion. Anything outside that allowlist is still a
+          # real conflict and is never touched.
           unexpected=$(printf '%s\n' "$conflicts" | grep -v '^\.github/star-history/' || true)
           if [ -n "$conflicts" ] && [ -z "$unexpected" ]; then
             resolved=1
             for path in $conflicts; do
-              if ! git checkout --theirs -- "$path" || ! git add -- "$path"; then
-                resolved=0
-                break
+              if git cat-file -e ":3:$path" 2>/dev/null; then
+                git checkout --theirs -- "$path" && git add -- "$path" || { resolved=0; break; }
+              else
+                git rm -q -- "$path" || { resolved=0; break; }
               fi
             done
             if [ "$resolved" = 1 ] && git commit --no-edit; then
@@ -183,7 +186,9 @@ jobs:
 
   publish-image:
     needs: sync
-    if: needs.sync.result == 'success'
+    # A forced publish must not hinge on the sync job: an expired SYNC_TOKEN fails
+    # sync at checkout, which would otherwise block shipping fork-only fixes.
+    if: ${{ !cancelled() && (needs.sync.result == 'success' || inputs.force_publish_image) }}
     runs-on: ubuntu-latest
     permissions:
       contents: read

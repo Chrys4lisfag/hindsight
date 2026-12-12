@@ -15,6 +15,11 @@ Strategies:
 - ``round-robin``: rotate the starting member per request (optionally weighted),
   then fall through the remaining members on error.
 
+With ``cooldown_seconds`` set, a member that fails is benched for that long: later
+requests skip straight to healthy members instead of re-paying the dead member's
+full retry budget each time. Benched members stay at the end of the order as a
+last resort, so a total outage still gets attempted rather than refused.
+
 Batch retain and any direct ``_provider_impl`` access operate on the **primary
 member only** (via attribute passthrough) — failover/round-robin apply to the
 interactive ``call`` / ``call_with_tools`` paths.
@@ -22,6 +27,7 @@ interactive ``call`` / ``call_with_tools`` paths.
 
 import logging
 import threading
+import time
 import uuid
 from typing import TYPE_CHECKING, Any
 
@@ -92,6 +98,9 @@ class MultiLLMProvider:
                 f"{len(members)} members (primary + indexed); they must match."
             )
         self._scheduler = _WeightedRoundRobin(weights)
+        # Monotonic deadline until which each member is benched; 0.0 = healthy.
+        self._benched_until = [0.0] * len(members)
+        self._clock = time.monotonic
 
     # ── routing ────────────────────────────────────────────────────────────────
 
@@ -99,9 +108,39 @@ class MultiLLMProvider:
         """Indices to try, in order, for one request."""
         n = len(self._members)
         if self._strategy.mode == LLM_STRATEGY_FAILOVER:
-            return list(range(n))
-        start = self._scheduler.next()
-        return [(start + i) % n for i in range(n)]
+            order = list(range(n))
+        else:
+            start = self._scheduler.next()
+            order = [(start + i) % n for i in range(n)]
+        if not self._strategy.cooldown_seconds:
+            return order
+        now = self._clock()
+        healthy = [i for i in order if self._benched_until[i] <= now]
+        benched = [i for i in order if self._benched_until[i] > now]
+        return healthy + benched
+
+    def _bench(self, idx: int) -> None:
+        cooldown = self._strategy.cooldown_seconds
+        if not cooldown:
+            return
+        now = self._clock()
+        was_healthy = self._benched_until[idx] <= now
+        self._benched_until[idx] = now + cooldown
+        if was_healthy:
+            member = self._members[idx]
+            logger.warning(
+                "LLM member %d (%s/%s) benched for %.0fs after failing; routing to the next healthy member",
+                idx,
+                member.provider,
+                member.model,
+                cooldown,
+            )
+
+    def _clear_bench(self, idx: int) -> None:
+        if self._benched_until[idx]:
+            self._benched_until[idx] = 0.0
+            member = self._members[idx]
+            logger.info("LLM member %d (%s/%s) recovered; back in rotation", idx, member.provider, member.model)
 
     async def _dispatch(self, method_name: str, **kwargs: Any) -> Any:
         last_exc: BaseException | None = None
@@ -109,11 +148,12 @@ class MultiLLMProvider:
         for position, idx in enumerate(order):
             member = self._members[idx]
             try:
-                return await getattr(member, method_name)(**kwargs)
+                result = await getattr(member, method_name)(**kwargs)
             except BaseException as e:  # noqa: BLE001 - re-raised unless it should fail over
                 if not _should_failover(e):
                     raise
                 last_exc = e
+                self._bench(idx)
                 remaining = len(order) - position - 1
                 logger.warning(
                     "LLM member %d (%s/%s) failed on %s: %s%s",
@@ -124,6 +164,9 @@ class MultiLLMProvider:
                     e,
                     f"; trying next member ({remaining} left)" if remaining else "; no members left",
                 )
+            else:
+                self._clear_bench(idx)
+                return result
         # All members failed; surface the last error (loop ran at least once).
         assert last_exc is not None
         raise last_exc

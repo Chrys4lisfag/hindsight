@@ -198,3 +198,61 @@ async def test_verify_connection_strict_primary_soft_secondary():
     b = FakeMember("b", RuntimeError("down"))
     await _failover(a, b).verify_connection()
     assert a.verified == 1 and b.verified == 1
+
+
+# ── cooldown benching ──────────────────────────────────────────────────────────
+
+
+def _failover_with_cooldown(*members, cooldown=3600.0):
+    multi = MultiLLMProvider(list(members), LLMStrategyConfig(mode="failover", cooldown_seconds=cooldown))
+    now = [1000.0]
+    multi._clock = lambda: now[0]
+    return multi, now
+
+
+async def test_failed_primary_is_skipped_for_the_cooldown():
+    a = FakeMember("a", RuntimeError("quota exhausted"))
+    b = FakeMember("b", "RB")
+    multi, now = _failover_with_cooldown(a, b)
+
+    assert await multi.call(messages=[]) == "RB"
+    now[0] += 3599
+    assert await multi.call(messages=[]) == "RB"
+
+    # The dead primary is not retried while benched: one attempt total, not one per request.
+    assert (a.calls, b.calls) == (1, 2)
+
+
+async def test_primary_is_retried_after_cooldown_and_recovers():
+    a = FakeMember("a", RuntimeError("quota exhausted"))
+    b = FakeMember("b", "RB")
+    multi, now = _failover_with_cooldown(a, b)
+    await multi.call(messages=[])
+
+    a.behavior = "RA"
+    now[0] += 3601
+    assert await multi.call(messages=[]) == "RA"
+    assert await multi.call(messages=[]) == "RA"
+    assert (a.calls, b.calls) == (3, 1)
+
+
+async def test_benched_member_is_still_tried_when_every_healthy_member_fails():
+    a = FakeMember("a", RuntimeError("primary down"))
+    b = FakeMember("b", RuntimeError("fallback down"))
+    multi, now = _failover_with_cooldown(a, b)
+    with pytest.raises(RuntimeError):
+        await multi.call(messages=[])
+
+    a.behavior = "RA"
+    now[0] += 10
+    # Both benched: order stays primary-first, so a recovered primary still serves.
+    assert await multi.call(messages=[]) == "RA"
+
+
+async def test_without_cooldown_primary_is_retried_every_request():
+    a = FakeMember("a", RuntimeError("down"))
+    b = FakeMember("b", "RB")
+    multi = _failover(a, b)
+    await multi.call(messages=[])
+    await multi.call(messages=[])
+    assert (a.calls, b.calls) == (2, 2)

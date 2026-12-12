@@ -1784,11 +1784,15 @@ class LLMStrategyConfig:
     ``mode`` is "failover" (try members in order) or "round-robin" (rotate the
     starting member per request, then fall through the rest on error). ``weights``
     is round-robin only: positive integers, one per member (primary first), giving
-    an unbalanced rotation; ``None`` means uniform.
+    an unbalanced rotation; ``None`` means uniform. ``cooldown_seconds`` benches a
+    member that failed (after its own retries) for that long, so later requests go
+    straight to a healthy member instead of re-paying the dead member's retry budget;
+    ``0`` disables benching.
     """
 
     mode: str
     weights: list[int] | None = None
+    cooldown_seconds: float = 0.0
 
 
 def _parse_llm_strategy(raw: str | None) -> LLMStrategyConfig | None:
@@ -1820,7 +1824,12 @@ def _parse_llm_strategy(raw: str | None) -> LLMStrategyConfig | None:
         if not isinstance(weights, list) or not weights or not all(isinstance(w, int) and w > 0 for w in weights):
             raise ValueError("LLM strategy 'weights' must be a non-empty list of positive integers.")
 
-    return LLMStrategyConfig(mode=mode, weights=weights)
+    cooldown = parsed.get("cooldown_seconds", 0)
+    # bool is an int subclass; reject it so `true` isn't read as a 1-second cooldown.
+    if isinstance(cooldown, bool) or not isinstance(cooldown, (int, float)) or cooldown < 0:
+        raise ValueError("LLM strategy 'cooldown_seconds' must be a non-negative number.")
+
+    return LLMStrategyConfig(mode=mode, weights=weights, cooldown_seconds=float(cooldown))
 
 
 def _parse_llm_members(prefix: str) -> list[LLMMemberConfig]:

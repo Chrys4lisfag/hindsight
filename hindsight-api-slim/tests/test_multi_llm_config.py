@@ -204,6 +204,18 @@ def test_parse_strategy_weights_must_be_positive_ints():
         _parse_llm_strategy('{"mode": "round-robin", "weights": []}')
 
 
+def test_parse_strategy_cooldown_seconds():
+    s = _parse_llm_strategy('{"mode": "failover", "cooldown_seconds": 3600}')
+    assert s == LLMStrategyConfig(mode="failover", weights=None, cooldown_seconds=3600.0)
+    assert _parse_llm_strategy('{"mode": "failover"}').cooldown_seconds == 0.0
+
+
+@pytest.mark.parametrize("value", ["-1", "true", '"3600"', "null"])
+def test_parse_strategy_cooldown_seconds_rejects_invalid(value):
+    with pytest.raises(ValueError, match="cooldown_seconds"):
+        _parse_llm_strategy(f'{{"mode": "failover", "cooldown_seconds": {value}}}')
+
+
 # ── from_env integration ────────────────────────────────────────────────────────
 
 

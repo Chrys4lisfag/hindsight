@@ -445,6 +445,8 @@ The strategy JSON supports two modes:
 - `{"mode": "failover"}` — try members in order (primary first); on a member's failure (after its own retries) advance to the next.
 - `{"mode": "round-robin"}` — rotate the starting member per request to spread load, then fall through the rest on failure. Add `"weights": [3, 1, ...]` (positive ints, one per member, primary first) for an **unbalanced** rotation.
 
+Either mode accepts `"cooldown_seconds"` (non-negative number, default `0` = off). A member that fails (after its own retries) is benched for that long: later requests skip straight to the next healthy member instead of re-paying the dead member's retry budget each time — useful when the primary is out of quota. Benched members are still tried last, so a total outage is attempted rather than refused; the first success clears the bench.
+
 ```bash
 # Primary OpenAI, failover to Groq then Anthropic
 export HINDSIGHT_API_LLM_PROVIDER=openai
@@ -457,6 +459,9 @@ export HINDSIGHT_API_LLM_STRATEGY='{"mode": "failover"}'
 
 # Weighted round-robin: serve the primary 3x as often as member 1
 export HINDSIGHT_API_LLM_STRATEGY='{"mode": "round-robin", "weights": [3, 1]}'
+
+# Failover that stops hammering an exhausted primary for an hour
+export HINDSIGHT_API_LLM_STRATEGY='{"mode": "failover", "cooldown_seconds": 3600}'
 ```
 
 **Per-operation chains.** Each operation can define its own members + strategy with the `RETAIN` / `REFLECT` / `CONSOLIDATION` prefix (e.g. `HINDSIGHT_API_RETAIN_LLM_1_PROVIDER`, `HINDSIGHT_API_RETAIN_LLM_STRATEGY`). A per-operation slot with no indexed members (or no strategy) inherits the global chain.
